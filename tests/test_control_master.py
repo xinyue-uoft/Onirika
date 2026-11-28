@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import socket
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -597,7 +599,20 @@ class TestProbeSocket:
 
 
 class TestPersistReuse:
-    REQUEST = {"host_arg": "alice@srv", "target": "alice@srv", "port": 22}
+    REQUEST = {
+        "host_arg": "alice@srv",
+        "target": "alice@srv",
+        "port": 22,
+        "hostname": "srv",
+        "user": "alice",
+    }
+    ONE_FIELD_DIFFERS = [
+        ("host_arg", "other"),
+        ("target", "bob@srv"),
+        ("port", 2222),
+        ("hostname", "other-srv"),
+        ("user", "bob"),
+    ]
 
     def _setup(self, tmp_path, monkeypatch, check_ok=True):
         """Fake ssh. Returns the list of ``ssh -M`` argv that were run."""
@@ -650,9 +665,7 @@ class TestPersistReuse:
         assert result.control_path == str(sock)
         assert runs == []
 
-    @pytest.mark.parametrize(
-        "field,value", [("host_arg", "other"), ("target", "bob@srv"), ("port", 2222)]
-    )
+    @pytest.mark.parametrize("field,value", ONE_FIELD_DIFFERS)
     def test_skips_entry_when_one_field_differs(self, tmp_path, monkeypatch, listen, field, value):
         runs = self._setup(tmp_path, monkeypatch)
         sock = listen(tmp_path / "old.sock")
@@ -665,19 +678,26 @@ class TestPersistReuse:
         assert len(runs) == 1
         assert sock.exists()
 
-    @pytest.mark.parametrize(
-        "field,value", [("host_arg", "other"), ("target", "bob@srv"), ("port", 2222)]
-    )
+    @pytest.mark.parametrize("field,value", ONE_FIELD_DIFFERS)
     def test_mismatch_at_create_path_raises(self, tmp_path, monkeypatch, listen, field, value):
         runs = self._setup(tmp_path, monkeypatch)
         sock = listen(tmp_path / "fixed.sock")
         cm._save_registry(tmp_path / "m.json", {str(sock): {**self.REQUEST, field: value}})
 
-        with pytest.raises(RuntimeError, match="registered for"):
+        with pytest.raises(RuntimeError, match=f"{field}: registered"):
             self._persist(tmp_path, control_path=str(sock))
 
         assert runs == []
         assert sock.exists()
+
+    def test_skips_entry_without_hostname_and_user(self, tmp_path, monkeypatch, listen):
+        runs = self._setup(tmp_path, monkeypatch)
+        sock = listen(tmp_path / "old.sock")
+        old = {k: self.REQUEST[k] for k in ("host_arg", "target", "port")}
+        cm._save_registry(tmp_path / "m.json", {str(sock): old})
+
+        assert self._persist(tmp_path).reused is False
+        assert len(runs) == 1
 
     def test_failed_check_on_live_socket_raises(self, tmp_path, monkeypatch, listen):
         runs = self._setup(tmp_path, monkeypatch, check_ok=False)
@@ -794,3 +814,160 @@ class TestCLIIntegration:
         out = capsys.readouterr().out
         assert "onirika persist" in out
         assert "onirika clean-up" in out
+
+
+class TestConfiguredHostPort:
+    def _setup(self, tmp_path, monkeypatch, config_port, ssh_default_port=22):
+        """Fake ssh for host "prod". Returns (config path, ``ssh -M`` argv list)."""
+        port_line = f"    port: {config_port}\n" if config_port else ""
+        cfg = _write_config(
+            tmp_path,
+            f'hosts:\n  prod:\n    ssh_host: srv\n    user: alice\n{port_line}'
+            f'    control_path: "{tmp_path}/ssh/ctrl-%r@%h:%p"\n',
+        )
+        monkeypatch.setattr(
+            cm,
+            "resolve_ssh_config",
+            lambda target, port=None, control_path_override=None: cm.SSHResolvedConfig(
+                hostname="srv",
+                user="alice",
+                port=port or ssh_default_port,
+                control_path=control_path_override,
+            ),
+        )
+        runs: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            runs.append(argv)
+            _make_unix_socket(Path(argv[argv.index("-S") + 1]))
+            return subprocess.CompletedProcess(argv, 0)
+
+        monkeypatch.setattr(cm.subprocess, "run", fake_run)
+        monkeypatch.setattr(cm, "check_master", lambda *a, **kw: (True, 1, ""))
+        return cfg, runs
+
+    def _persist(self, tmp_path, cfg, **kw):
+        return cm.persist_master(
+            "prod",
+            config_path=cfg,
+            registry_path=tmp_path / "m.json",
+            ssh_dir=tmp_path / "ssh",
+            **kw,
+        )
+
+    @pytest.mark.parametrize(
+        "config_port,ssh_default,requested",
+        [(2222, 22, 2200), (2222, 22, 22), (None, 22, 2200), (None, 2200, 22)],
+    )
+    def test_different_port_is_rejected(
+        self, tmp_path, monkeypatch, config_port, ssh_default, requested
+    ):
+        cfg, runs = self._setup(tmp_path, monkeypatch, config_port, ssh_default)
+
+        with pytest.raises(ValueError, match="differs from port"):
+            self._persist(tmp_path, cfg, port=requested)
+
+        assert runs == []
+        assert not (tmp_path / "m.json").exists()
+
+    @pytest.mark.parametrize("config_port,requested", [(2222, 2222), (None, 22)])
+    def test_matching_port_is_accepted(self, tmp_path, monkeypatch, config_port, requested):
+        cfg, runs = self._setup(tmp_path, monkeypatch, config_port)
+
+        result = self._persist(tmp_path, cfg, port=requested)
+
+        assert result.control_path.endswith(f":{requested}")
+        assert len(runs) == 1
+
+
+# Runs in a subprocess: argv = registry path, worker id, number of updates.
+_UPDATE_WORKER = """
+import sys
+from pathlib import Path
+from onirika import control_master as cm
+
+path, worker, count = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+for i in range(count):
+    cm._update_registry(path, lambda m: m.update({f"/x/{worker}-{i}": {}}))
+"""
+
+
+class TestRegistryConcurrency:
+    OTHER = {"/other.sock": {"target": "other"}}
+
+    def _add_other(self, reg_path):
+        """Simulate another process registering a master."""
+        cm._update_registry(reg_path, lambda m: m.update(self.OTHER))
+
+    def test_parallel_updates_keep_every_entry(self, tmp_path):
+        reg = tmp_path / "masters.json"
+        env = {**os.environ, "PYTHONPATH": str(Path(cm.__file__).parents[1])}
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", _UPDATE_WORKER, str(reg), str(w), "50"], env=env
+            )
+            for w in range(4)
+        ]
+        assert [p.wait(timeout=60) for p in procs] == [0, 0, 0, 0]
+        assert len(cm._load_registry(reg)) == 200
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_persist_keeps_entry_added_during_login_without_holding_lock(
+        self, tmp_path, monkeypatch
+    ):
+        helper = TestPersistReuse()
+        helper._setup(tmp_path, monkeypatch)
+        reg = tmp_path / "m.json"
+        fake_ssh = cm.subprocess.run
+
+        def slow_login(argv, **kwargs):
+            # Fails with BlockingIOError if persist holds the lock during ssh.
+            with open(reg.with_suffix(".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._add_other(reg)
+            return fake_ssh(argv, **kwargs)
+
+        monkeypatch.setattr(cm.subprocess, "run", slow_login)
+
+        result = helper._persist(tmp_path)
+
+        assert set(cm._load_registry(reg)) == {"/other.sock", result.control_path}
+
+    def test_reuse_pid_update_keeps_concurrent_entry(self, tmp_path, monkeypatch, listen):
+        helper = TestPersistReuse()
+        helper._setup(tmp_path, monkeypatch)
+        reg = tmp_path / "m.json"
+        sock = str(listen(tmp_path / "old.sock"))
+        cm._save_registry(reg, {sock: dict(helper.REQUEST)})
+
+        def check(*a, **kw):
+            self._add_other(reg)
+            return True, 42, ""
+
+        monkeypatch.setattr(cm, "check_master", check)
+        helper._persist(tmp_path)
+
+        saved = cm._load_registry(reg)
+        assert saved["/other.sock"] == self.OTHER["/other.sock"]
+        assert saved[sock]["pid"] == 42
+
+    @pytest.mark.parametrize("replaced", [False, True])
+    def test_cleanup_deletes_only_unchanged_entries(self, tmp_path, monkeypatch, replaced):
+        monkeypatch.setenv("ONIRIKA_CONFIG", str(tmp_path / "no-config.yaml"))
+        reg = tmp_path / "m.json"
+        dead = str(_make_unix_socket(tmp_path / "ssh" / "onirika-ctrl-a@h:22"))
+        cm._save_registry(reg, {dead: {"pid": 1}})
+        real_probe = cm.probe_socket
+
+        def probe(path, *a, **kw):
+            result = real_probe(path, *a, **kw)
+            self._add_other(reg)
+            if replaced:
+                cm._update_registry(reg, lambda m: m.update({dead: {"pid": 2}}))
+            return result
+
+        monkeypatch.setattr(cm, "probe_socket", probe)
+        cm.cleanup_masters(registry_path=reg, ssh_dir=tmp_path / "ssh")
+
+        expected = {**self.OTHER, **({dead: {"pid": 2}} if replaced else {})}
+        assert cm._load_registry(reg) == expected

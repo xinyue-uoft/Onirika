@@ -452,7 +452,8 @@ def _exec_persist(rest: list[str]) -> None:
                 f"  --interval N         ServerAliveInterval in seconds (default: {DEFAULT_SERVER_ALIVE_INTERVAL})\n"
                 f"  --count-max N        ServerAliveCountMax missed pulses (default: {DEFAULT_SERVER_ALIVE_COUNT_MAX})\n"
                 "  -S, --control-path   Explicit ControlPath socket override\n"
-                "  -p, --port N         SSH port override\n"
+                "  -p, --port N         SSH port override. For a configured host,\n"
+                "                       must match its port\n"
                 "  -c, --config FILE    Onirika config path\n"
                 "  -q, --quiet          Only print the ControlMaster socket path"
             )

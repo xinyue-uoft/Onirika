@@ -21,6 +21,7 @@ A socket is stale only if ``connect()`` is refused.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -30,7 +31,9 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -123,11 +126,33 @@ def _save_registry(registry_path: Path, masters: dict[str, dict]) -> None:
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(registry_path.parent, 0o700)
 
-    tmp = registry_path.with_suffix(".json.tmp")
     payload = json.dumps({"masters": masters}, indent=2, sort_keys=True) + "\n"
-    tmp.write_text(payload)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, registry_path)
+    fd, tmp = tempfile.mkstemp(
+        dir=registry_path.parent, prefix=f"{registry_path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(payload)
+        os.replace(tmp, registry_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _update_registry(
+    registry_path: Path, update: Callable[[dict[str, dict]], None]
+) -> None:
+    """Reload the registry, apply *update*, and save, under an exclusive lock.
+
+    Do not hold this lock across ``ssh``.
+    """
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(registry_path.with_suffix(".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        masters = _load_registry(registry_path)
+        update(masters)
+        _save_registry(registry_path, masters)
 
 
 def _normalize_path(path: str) -> str:
@@ -452,10 +477,24 @@ def _dedupe(paths: list[str | None]) -> list[str]:
     return result
 
 
-def _entry_matches(meta: dict, host_arg: str, target: str, port: int) -> bool:
-    """True if a registry entry has the same host_arg, target, and port."""
-    recorded = (meta.get("host_arg"), meta.get("target"), meta.get("port"))
-    return recorded == (host_arg, target, port)
+def _endpoint(host_arg: str, target: str, resolved: SSHResolvedConfig) -> dict:
+    """Registry fields that must all match before a master is reused."""
+    return {
+        "host_arg": host_arg,
+        "target": target,
+        "port": resolved.port,
+        "hostname": resolved.hostname,
+        "user": resolved.user,
+    }
+
+
+def _mismatches(meta: dict, endpoint: dict) -> list[str]:
+    """Describe the endpoint fields that differ from a registry entry."""
+    return [
+        f"{key}: registered {meta.get(key)!r}, requested {value!r}"
+        for key, value in endpoint.items()
+        if key not in meta or meta[key] != value
+    ]
 
 
 def _candidate_control_paths(
@@ -514,7 +553,7 @@ def _candidate_control_paths(
 
     # 4. Matching entries previously recorded in Onirika's registry.
     for path, meta in registry.items():
-        if _entry_matches(meta, host_arg, ssh_target, ssh_resolved.port):
+        if not _mismatches(meta, _endpoint(host_arg, ssh_target, ssh_resolved)):
             candidates.append(path)
 
     # 5. Onirika's dedicated ad-hoc persist socket path.
@@ -544,9 +583,10 @@ def persist_master(
 ) -> PersistResult:
     """Reuse an existing ControlMaster for *hostname* or open a persistent one.
 
-    A socket in the registry is reused only if its host_arg, target, and port
-    all match the request. Raises ``RuntimeError`` if a socket that cannot be
-    reused occupies the new master's path and is not stale.
+    A socket in the registry is reused only if its host_arg, target, port, and
+    resolved hostname and user all match the request. Raises ``RuntimeError`` if
+    a socket that cannot be reused occupies the new master's path and is not
+    stale. Raises ``ValueError`` if *port* differs from a configured host's port.
 
     When creating a new master, starts SSH in background master mode (``-M -f -N``)
     with keep-alive pulses (``ServerAliveInterval`` and ``ServerAliveCountMax``)
@@ -565,9 +605,7 @@ def persist_master(
     if host_cfg is not None:
         display_name = alias or hostname or host_cfg.ssh_host
         ssh_target = host_cfg.ssh_target
-        effective_port = port if port is not None else (
-            host_cfg.port if host_cfg.port != 22 else None
-        )
+        effective_port = host_cfg.port if host_cfg.port != 22 else None
     else:
         assert hostname is not None
         display_name = hostname
@@ -575,6 +613,15 @@ def persist_master(
         effective_port = port
 
     ssh_resolved = resolve_ssh_config(ssh_target, port=effective_port)
+
+    # Socket paths of a configured host are shared with the MCP server and proxy.
+    if host_cfg is not None and port is not None and port != ssh_resolved.port:
+        raise ValueError(
+            f"--port {port} differs from port {ssh_resolved.port} of configured "
+            f"host '{display_name}'. Edit the config, or pass [user@]hostname "
+            "with --port."
+        )
+
     registry = _load_registry(registry_path)
 
     candidates, create_path = _candidate_control_paths(
@@ -589,19 +636,17 @@ def persist_master(
     )
 
     # Prefer reusing an existing live ControlMaster.
+    endpoint = _endpoint(display_name, ssh_target, ssh_resolved)
     refusals: dict[str, str] = {}
     for candidate in candidates:
         if not os.path.lexists(candidate):
             continue
         meta = registry.get(candidate)
-        if meta is not None and not _entry_matches(
-            meta, display_name, ssh_target, ssh_resolved.port
-        ):
-            refusals[candidate] = (
-                f"registered for host_arg={meta.get('host_arg')}, "
-                f"target={meta.get('target')}, port={meta.get('port')}"
-            )
-            continue
+        if meta is not None:
+            diff = _mismatches(meta, endpoint)
+            if diff:
+                refusals[candidate] = "; ".join(diff)
+                continue
         alive, pid, msg = check_master(candidate, ssh_target, effective_port)
         if not alive:
             refusals[candidate] = f"ssh -O check failed: {msg}"
@@ -609,8 +654,11 @@ def persist_master(
             # Update PID if this socket is already tracked by Onirika, without
             # adopting unrelated non-Onirika sockets into the registry.
             if candidate in registry:
-                registry[candidate]["pid"] = pid
-                _save_registry(registry_path, registry)
+                def _set_pid(current: dict[str, dict]) -> None:
+                    if current.get(candidate) == registry[candidate]:
+                        current[candidate]["pid"] = pid
+
+                _update_registry(registry_path, _set_pid)
             return PersistResult(
                 control_path=candidate,
                 target=ssh_target,
@@ -674,17 +722,15 @@ def persist_master(
             f"ControlMaster did not become active at {create_path}: {msg}"
         )
 
-    registry[create_path] = {
+    entry = {
+        **endpoint,
         "control_path": create_path,
-        "target": ssh_target,
-        "host_arg": display_name,
-        "port": ssh_resolved.port,
         "pid": pid,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "server_alive_interval": interval,
         "server_alive_count_max": count_max,
     }
-    _save_registry(registry_path, registry)
+    _update_registry(registry_path, lambda current: current.update({create_path: entry}))
 
     return PersistResult(
         control_path=create_path,
@@ -804,7 +850,7 @@ def cleanup_masters(
     )
 
     items: list[CleanupItem] = []
-    registry_changed = False
+    removed: set[str] = set()  # registry keys to delete
 
     for path in sorted(discovered.keys()):
         meta = discovered[path]
@@ -812,9 +858,7 @@ def cleanup_masters(
         port = meta.get("port")
 
         if not os.path.lexists(path):
-            if path in registry:
-                del registry[path]
-                registry_changed = True
+            removed.add(path)
             items.append(
                 CleanupItem(
                     control_path=path,
@@ -826,9 +870,7 @@ def cleanup_masters(
             continue
 
         if not _is_unix_socket(path):
-            if path in registry:
-                del registry[path]
-                registry_changed = True
+            removed.add(path)
             items.append(
                 CleanupItem(
                     control_path=path,
@@ -855,9 +897,7 @@ def cleanup_masters(
         if state != "live":
             try:
                 _remove_stale_socket_file(path)
-                if path in registry:
-                    del registry[path]
-                    registry_changed = True
+                removed.add(path)
                 items.append(
                     CleanupItem(
                         control_path=path,
@@ -901,9 +941,7 @@ def cleanup_masters(
                 pass
 
         if state in ("stale", "missing"):
-            if path in registry:
-                del registry[path]
-                registry_changed = True
+            removed.add(path)
             items.append(
                 CleanupItem(
                     control_path=path,
@@ -924,7 +962,14 @@ def cleanup_masters(
                 )
             )
 
-    if registry_changed:
-        _save_registry(registry_path, registry)
+    # An entry written after `registry` was loaded is kept.
+    removed &= registry.keys()
+    if removed:
+        def _delete_unchanged(current: dict[str, dict]) -> None:
+            for key in removed:
+                if current.get(key) == registry[key]:
+                    del current[key]
+
+        _update_registry(registry_path, _delete_unchanged)
 
     return items

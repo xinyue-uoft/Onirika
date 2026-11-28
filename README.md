@@ -145,7 +145,7 @@ SOCK=$(onirika persist myserver)
 ssh -S "$SOCK" myserver uptime
 ```
 
-`onirika persist` checks for an already-live ControlMaster first and reuses it. A socket recorded in Onirika's local registry is reused only if the host argument, SSH target, and port all match. If no socket can be reused, it removes any stale socket, opens a new background master (`ssh -M -f -N` with `ControlPersist=yes`, `ServerAliveInterval=60`, `ServerAliveCountMax=3`), records it in Onirika's local registry, and prints the socket path to stdout. It exits with an error if a socket that is not stale occupies the new socket path.
+`onirika persist` checks for an already-live ControlMaster first and reuses it. A socket recorded in Onirika's local registry is reused only if the host argument, SSH target, port, and resolved hostname and user all match. For a configured host, `--port` must match the port that host already uses. If no socket can be reused, it removes any stale socket, opens a new background master (`ssh -M -f -N` with `ControlPersist=yes`, `ServerAliveInterval=60`, `ServerAliveCountMax=3`), records it in Onirika's local registry, and prints the socket path to stdout. It exits with an error if a socket that is not stale occupies the new socket path.
 
 To remove stale sockets or close Onirika's own masters:
 
